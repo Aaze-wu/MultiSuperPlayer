@@ -618,6 +618,10 @@ private fun MspAppScaffold(
                     // 上的另一份，那份活不过一次切标签。
                     viewModel = browseViewModel,
                     onPlayRequest = playFrom,
+                    // 「加入播放队列」**不**跳页：用户多半正听着东西在整理目录，
+                    // 切走会把刚翻到的那一层目录甩掉。只弹一条提示（由浏览页自己发，
+                    // 它知道真正交出去的是哪几条）。
+                    onAddToQueue = playbackViewModel::addToQueue,
                     onOpenSubtitle = openSubtitle,
                     // 从收藏页过来时直接打开那个目录。用掉就清空：留在那儿的话，
                     // 此后再点进浏览标签都会强制跳回同一个目录。

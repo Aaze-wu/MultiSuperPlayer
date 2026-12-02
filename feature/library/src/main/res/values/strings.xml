@@ -81,6 +81,8 @@
     <string name="msp_library_clear_selection">取消选择</string>
     <string name="msp_library_exit_selection">退出多选</string>
     <string name="msp_library_play_selection">播放</string>
+    <string name="msp_library_add_to_queue">加入播放队列</string>
+    <string name="msp_library_added_to_queue">已加入队列 %1$d 项</string>
 
     <!-- ===== 播放列表 ===== -->
     <string name="msp_library_add_to_playlist">加入播放列表</string>

@@ -80,6 +80,14 @@ internal class BrowserSelection(
     val onSelectAll: () -> Unit = {},
     val onClear: () -> Unit = {},
     val onAddToPlaylist: () -> Unit = {},
+    /**
+     * 把选中项**追加到播放队列尾部**（不打断正在播的那一条）。
+     *
+     * 和 [onPlay] 是两件事：那个是「换一条队列、从这一条开始放」，这个是
+     * 「往后面排着」。所以它们不能共用一个按钮——用户在听歌时整理目录，
+     * 想的是「这些待会儿放」，不是「现在就把正在听的换掉」。
+     */
+    val onAddToQueue: () -> Unit = {},
     val onFavorite: () -> Unit = {},
     val onPlay: () -> Unit = {},
 ) {

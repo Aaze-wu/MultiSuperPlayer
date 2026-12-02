@@ -111,8 +111,14 @@ plugins {
 // 1.4.14 做的是 `todo/thinks.txt` 里两项 [0]：
 // 随机播放改成「已播不重排、未播每次切歌重洗」（`ShuffleRules` 纯函数 + 自己装 `ShuffleOrder`），
 // 以及关于页的更新说明从「1.2.0 以来的全部改动」精简成「只讲本版」。两项都不动数据、不加权限。
+// 1.4.15 把 `todo/` 里剩下的四条 [0] 一次做完：
+// ①`todo/bugs.txt` 1（清掉通知栏控制器后点播放没反应 ⇒ `PlaybackStartRules` + 服务在跑就不再重复启动）；
+// ②bug 2（收藏提示在浏览页重复出现 ⇒ 一次性消息按 nonce 消费掉）；
+// ③bug 3（快速进出子目录时滚动位置偶发错乱 ⇒ `BrowseContentRules` 挡住「新目录 + 旧条目」那一帧）；
+// ④`todo/thinks.txt` 1（多选后「加入播放队列」，追加而不是重建会话）。
+// 同样不动数据格式、不加权限。
 
-val appVersionName: String = "1.4.14"
+val appVersionName: String = "1.4.15"
 
 /** 去掉预发行后缀的数值部分（`0.6.1-alpha.1` → `0.6.1`）。 */
 val appVersionCore: String = appVersionName.substringBefore('-').trim()

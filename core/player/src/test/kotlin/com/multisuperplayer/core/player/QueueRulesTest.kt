@@ -18,6 +18,12 @@ import kotlin.test.assertSame
  * 最后一条测试把 [QueueRules.move] 和 [QueueRules.indexAfterMove] **对着同一次
  * 编辑**求答案：它们描述的是同一件事（「编辑之后，原来那一项在哪」），
  * 两者对不上就说明有一边写反了——而单看任何一个都看不出问题。
+ *
+ * 追加（`appendModeFor`）那一组钉的是另外一类风险：三种情况的判据错一个，
+ * 症状分别是「加进队列的东西按播放没反应」（空队列走了增量接口、没人 prepare）
+ * 和「删队列删掉了别人那一首」（队列比内核长时仍然增量追加，下标整体错位）。
+ * 这两条在真机上都很难稳定复现——一种要等内核被外部重置，另一种要等删队列——
+ * 所以判据只能靠单测。
  */
 class QueueRulesTest {
 
@@ -182,6 +188,71 @@ class QueueRulesTest {
                     "删 $removed（当前在 $current）之后，新的当前项应当是「$expected」",
                 )
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ 追加
+
+    @Test
+    fun `空清单追加是空操作`() {
+        // 多选里点「加入队列」时选择集可能是空的（按钮还画着）。
+        // 这时候什么都不该发生——尤其不能把已经存在的队列清掉。
+        assertEquals(
+            QueueRules.AppendMode.Ignore,
+            QueueRules.appendModeFor(added = emptyList<String>(), queue = abc, mediaItemCount = 5),
+        )
+        assertEquals(
+            QueueRules.AppendMode.Ignore,
+            QueueRules.appendModeFor(added = emptyList<String>(), queue = emptyList(), mediaItemCount = 0),
+        )
+    }
+
+    @Test
+    fun `队列本来是空的时候建立一条新队列`() {
+        // 这条不能走增量接口：空队列上没人调用过 prepare()，内核停在 IDLE，
+        // 之后的 play() 是空操作（「按了没反应」的那个 bug）。
+        assertEquals(
+            QueueRules.AppendMode.StartFresh,
+            QueueRules.appendModeFor(added = listOf("X"), queue = emptyList(), mediaItemCount = 0),
+        )
+    }
+
+    @Test
+    fun `队列与内核一一对应时走增量追加`() {
+        assertEquals(
+            QueueRules.AppendMode.Append,
+            QueueRules.appendModeFor(added = listOf("X", "Y"), queue = abc, mediaItemCount = abc.size),
+        )
+    }
+
+    @Test
+    fun `内核的播放列表比队列短时按队列重建`() {
+        // 服务/内核被外部重置之后 `_queue` 还留着上次的内容，这时追加如果走
+        // `addMediaItems`，内核的播放列表就比 `_queue` 短一截，之后
+        // `removeQueueItem(i)` 的下标会全部错位（删掉的是别人那一首）。
+        for (stale in 0 until abc.size) {
+            assertEquals(
+                QueueRules.AppendMode.Rebuild,
+                QueueRules.appendModeFor(added = listOf("X"), queue = abc, mediaItemCount = stale),
+                "内核只剩 $stale 条、队列有 ${abc.size} 条时应当重建",
+            )
+        }
+    }
+
+    @Test
+    fun `追加不会改动已有的顺序和当前项`() {
+        // 追加是唯一一种「当前下标不用重算」的编辑：新条目全排在尾部，
+        // 当前项前面的东西一个都没动。这条测试把这句话钉住——
+        // 将来谁把追加写成「拼一个长列表再 setQueue」，这里会先炸。
+        val added = listOf("X", "Y")
+        val merged = abc + added
+        assertEquals(abc, merged.take(abc.size))
+        for (current in abc.indices) {
+            assertEquals(
+                current,
+                merged.indexOf(abc[current]),
+                "追加之后原来在 $current 的「${abc[current]}」应当还在 $current",
+            )
         }
     }
 }

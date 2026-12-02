@@ -104,6 +104,14 @@ private const val BROWSE_TAG = "BrowseRoute"
 @Composable
 fun BrowseRoute(
     onPlayRequest: (List<MediaEntry>, Int) -> Unit = { _, _ -> },
+    /**
+     * 把多选中的条目**追加到播放队列尾部**（不打断正在播的那一条）。
+     *
+     * 和 [onPlayRequest] 刻意分开：那个是「换一条队列、从这一条开始放」，
+     * 这个是「排到后面」。两者的界面反馈也不一样（前者立刻跳去播放页，
+     * 后者只弹一条提示，本页不动），合并成一个参数就总要传一个“模式”进来。
+     */
+    onAddToQueue: (List<MediaEntry>) -> Unit = {},
     onOpenSubtitle: (SubtitleSource) -> Unit = {},
     onOpenNetwork: () -> Unit = {},
     pendingFavorite: Favorite.Folder? = null,
@@ -153,12 +161,24 @@ fun BrowseRoute(
     val selectedEntries = LibrarySelectionRules.resolve(selectable, selectedIds)
 
     val snackbarHostState = remember { SnackbarHostState() }
-    val messageText = message?.text?.string()
     LaunchedEffect(message?.nonce) {
-        val text = messageText ?: return@LaunchedEffect
+        val current = message ?: return@LaunchedEffect
         // nonce 而不是 text 做 key：连续两次「已加入 3 项」是完全相等的对象，
         // 只按文本判断的话第二条不会显示，用户会以为第二次点击没生效。
-        snackbarHostState.showSnackbar(text)
+        //
+        // 显示完必须**消费掉**：这个 ViewModel 是 Activity 作用域的（见 MspApp 里
+        // `browseViewModel` 的注释），活过本页的销毁；不清的话每次切回浏览标签都会把
+        // 最后那条提示再放一遍。`finally` 而不是顺序执行：切标签会把本 effect 取消，
+        // 取消路径上同样要清（否则中途离开照样会重放）。
+        // 解析文案用 `resolve(context.resources)` 而不是 Compose 的 `string()`：
+        // 后者是 `@Composable`，而 `LaunchedEffect` 的块不是组合作用域，
+        // 把它包进 `try / finally` 会被编译器直接拒掉（"Try catch is not supported
+        // around composable function invocations"）。
+        try {
+            snackbarHostState.showSnackbar(current.text.resolve(context.resources))
+        } finally {
+            viewModel.dismissMessage(current.nonce)
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -211,6 +231,15 @@ fun BrowseRoute(
         onFavorite = { viewModel.toggleFavorite(selectedEntries) },
         favoriteAll = FavoriteRules.allFavorited(favorites, selectedEntries),
         onPlay = { if (selectedEntries.isNotEmpty()) onPlayRequest(selectedEntries, 0) },
+        onAddToQueue = {
+            if (selectedEntries.isNotEmpty()) {
+                onAddToQueue(selectedEntries)
+                // 提示在这里发而不是交给调用方：文案里的条数必须就是**真的移交给
+                // 播放器的那个清单**的长度，两处分头算的话，任何一边以后加一条
+                // “剃掉不可播项”的逻辑，界面上就会出现一个跟实际不符的数字。
+                viewModel.reportAddedToQueue(selectedEntries.size)
+            }
+        },
     )
 
     // 当前目录是否已收藏。目录页的星标要跟着收藏列表实时变（收藏页/别处取消之后回来也是对的）。

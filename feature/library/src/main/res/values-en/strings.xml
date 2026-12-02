@@ -82,6 +82,8 @@
     <string name="msp_library_clear_selection">Deselect all</string>
     <string name="msp_library_exit_selection">Exit selection</string>
     <string name="msp_library_play_selection">Play</string>
+    <string name="msp_library_add_to_queue">Add to play queue</string>
+    <string name="msp_library_added_to_queue">Added %1$d item(s) to the queue</string>
 
     <!-- ===== Playlists ===== -->
     <string name="msp_library_add_to_playlist">Add to playlist</string>

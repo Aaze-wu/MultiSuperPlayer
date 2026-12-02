@@ -137,6 +137,26 @@ interface PlaybackController : TrackSelectionController {
     )
 
     /**
+     * 把 [entries] **追加**到现有队列的尾部：不换当前项、不停播放、不改播放状态。
+     *
+     * ## 和 [setQueue] 的区别
+     *
+     * [setQueue] 是「换一条队列」（重开播放会话：画面闪一下、缓冲重来、手选的
+     * 音轨和字幕回到自动）。用户在多选里点了「加入播放队列」时，正在听的那一首
+     * 一秒都不该被打断，所以这里走增量接口。
+     *
+     * ## 队列本来就是空的时候
+     *
+     * 那就不是追加了：按 [setQueue] 建立一条新队列，当前项是第一条，但
+     * **`playWhenReady = false`**——用户点的是「加入队列」，不是「现在就放」。
+     * 空队列必须走这条路，因为它是唯一会 `prepare()` 的：不 prepare 的话内核停在
+     * IDLE，之后按播放是空操作（见 `PlaybackStartRules`）。
+     *
+     * 空清单是合法的空操作，不会把已经存在的队列清掉。
+     */
+    fun enqueue(entries: List<MediaEntry>)
+
+    /**
      * 直接把播放位置跳到队列里的第 [index] 项并开始播放（越界则什么都不做）。
      *
      * ## 为什么不是「拖到第 N 首」用 [skipToNext] 连按 N 次

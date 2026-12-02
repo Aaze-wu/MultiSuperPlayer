@@ -97,4 +97,46 @@ object QueueRules {
         val withoutSource = if (from < currentIndex) currentIndex - 1 else currentIndex
         return if (to <= withoutSource) withoutSource + 1 else withoutSource
     }
+
+    /**
+     * 「往队列尾部追加一批条目」这次落到内核上的到底是哪种动作。
+     *
+     * 三种情况的差别不在「列表长什么样」，而在**要不要重开播放会话**：
+     *
+     * - [AppendMode.StartFresh]：队列本来是空的。这时「追加」实际是「建立一条新队列」，
+     *   必须走完整的 `setQueue`（那是唯一会 `prepare()` 的路径，不 prepare 的话
+     *   内核停在 IDLE，之后按播放是空操作——见 `PlaybackStartRules`）。
+     *   但它**不该开始播放**：用户点的是「加入队列」，不是「现在就放」。
+     * - [AppendMode.Append]：队列和内核的播放列表严格一一对应（长度相等就是这份
+     *   一致性的判据），可以走增量接口 `addMediaItems`，当前项、进度、手选的音轨
+     *   和字幕全都原封不动。
+     * - [AppendMode.Rebuild]：队列里有东西，但内核的播放列表已经对不上（长度不等）。
+     *   这是真实会发生的：服务/内核被外部重置过之后 `_queue` 还留着上次的内容。
+     *   这时候再 `addMediaItems` 会得到一个「比队列短一截」的播放列表，之后
+     *   `removeQueueItem(i)` 之类的下标就会错位——只能按队列重建。
+     *
+     * 为什么这条要抽成纯函数：三种情况里只有一种（Append）是热路径，另外两种
+     * 都是「很久才碰上一次」，在真机上几乎没法稳定复现；而写错了的症状分别是
+     * 「加进队列的东西点不动」和「删队列删错了那一首」。所以判据必须在单测里钉住。
+     */
+    fun <T> appendModeFor(added: List<T>, queue: List<T>, mediaItemCount: Int): AppendMode {
+        if (added.isEmpty()) return AppendMode.Ignore
+        if (queue.isEmpty()) return AppendMode.StartFresh
+        return if (mediaItemCount == queue.size) AppendMode.Append else AppendMode.Rebuild
+    }
+
+    /** 见 [appendModeFor]。 */
+    enum class AppendMode {
+        /** 没有东西可加（空清单），什么都不做。 */
+        Ignore,
+
+        /** 队列本来就是空的：这是「建立一条新队列」，不是追加。 */
+        StartFresh,
+
+        /** 队列与内核一一对应：在内核尾部增量追加。 */
+        Append,
+
+        /** 队列里有东西但内核的播放列表对不上：按队列重建。 */
+        Rebuild,
+    }
 }

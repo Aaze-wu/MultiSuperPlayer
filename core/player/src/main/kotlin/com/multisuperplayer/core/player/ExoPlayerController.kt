@@ -368,8 +368,9 @@ class ExoPlayerController(
      */
     private var pendingErrorMessage: String? = null
 
-    /** 避免重复 `startService`：每调一次都会投递一次 onStartCommand。 */
-    private var serviceRunning = false
+    // 播放服务是否活着**不在这里记账**：它会被 Media3 自己（无法归属的启动 Intent、
+    // `onTaskRemoved` 且没在播）和系统（回收、强行停止）停掉，调用方看不见。
+    // 唯一来源是 `MspPlaybackService.isRunning`，由服务在 onCreate/onDestroy 里写。
 
     init {
         // 必须在 addListener 之前：这两条参数决定了「第一条媒体加载完时选哪条字幕轨」，
@@ -1040,18 +1041,63 @@ class ExoPlayerController(
      * 失败不抛：通知栏控制是增强功能，拿不到它不应该让播放本身不可用。
      */
     private fun ensureServiceStarted() {
-        if (serviceRunning) return
+        // 判断依据必须是**服务的真实状态**，不能是「我上次启动过」。
+        // 服务被外部停掉后（见 MspPlaybackService.isRunning 的注释）重新拉起，
+        // 是让 addSession() 重跑、通知栏与前台服务回来的唯一途径。
+        if (MspPlaybackService.isRunning) return
         runCatching { appContext.startService(Intent(appContext, MspPlaybackService::class.java)) }
-            .onSuccess { serviceRunning = true }
             .onFailure { error ->
                 MspLog.w(TAG, error) { "启动播放服务失败，将只在前台播放（无通知栏控制）" }
             }
     }
 
     private fun stopServiceIfRunning() {
-        if (!serviceRunning) return
+        if (!MspPlaybackService.isRunning) return
         runCatching { appContext.stopService(Intent(appContext, MspPlaybackService::class.java)) }
-        serviceRunning = false
+    }
+
+    /**
+     * 「开始播放」的唯一实现：按 [PlaybackStartRules] 决定内核侧要准备什么。
+     *
+     * 过去的 `togglePlayPause()` / `resume()` / `playQueueItem()` 都是直接 `play()`，
+     * 而 `play()` 在 `STATE_IDLE` 与 `STATE_ENDED` 上是**空操作**（既不报错也不推进），
+     * 于是「按了没反应」成了两个 bug 的公共症状。
+     *
+     * 启动服务放在这里而不是各个调用方：三条路径都需要它，而“服务该不该起”只取决于
+     * 内核是不是真有东西可播，[PlaybackStartRules.Action.Ignore] 已经给出了答案。
+     *
+     * 调用方必须已经处在主线程（本文件的写入一律经 [onMain]）。
+     */
+    private fun startPlaybackNow() {
+        val action = PlaybackStartRules.actionFor(
+            playbackState = player.playbackState,
+            mediaItemCount = player.mediaItemCount,
+            queueSize = _queue.value.size,
+        )
+        when (action) {
+            PlaybackStartRules.Action.Ignore -> return
+
+            PlaybackStartRules.Action.Play -> Unit
+
+            // 内核丢了媒体项但队列还在：把队列重新交给内核，否则没有任何东西可播。
+            PlaybackStartRules.Action.ReloadThenPlay -> {
+                val entries = _queue.value
+                val index = _currentIndex.value.coerceIn(entries.indices)
+                player.setMediaItems(entries.map(MediaItemMapper::toMediaItem), index, C.TIME_UNSET)
+                if (player.shuffleModeEnabled) installShuffleOrderStartingAt(index)
+            }
+
+            PlaybackStartRules.Action.SeekThenPlay -> player.seekToDefaultPosition()
+
+            PlaybackStartRules.Action.PrepareThenPlay -> Unit
+        }
+        // 除了「就绪直接播」，其余分支都要求内核重新走一次加载流程。
+        // 不能反过来「只要不是 READY 就 prepare」：`STATE_ENDED` 上 prepare 会把
+        // 当前项从头重新加载，丢掉 seekToDefaultPosition 的语义。
+        if (action != PlaybackStartRules.Action.Play) player.prepare()
+
+        ensureServiceStarted()
+        player.play()
     }
 
     // -------------------------------------------------------------------- 解码方式
@@ -1247,16 +1293,56 @@ class ExoPlayerController(
         }
     }
 
+    override fun enqueue(entries: List<MediaEntry>) {
+        if (entries.isEmpty()) return
+        onMain {
+            val queue = _queue.value
+            when (QueueRules.appendModeFor(entries, queue, player.mediaItemCount)) {
+                QueueRules.AppendMode.Ignore -> return@onMain
+
+                // 空队列：这是「建立一条新队列」，只有 setQueue 会 prepare()。
+                // 不自动播放——用户点的是「加入队列」。
+                QueueRules.AppendMode.StartFresh -> {
+                    setQueue(entries, startIndex = 0, playWhenReady = false)
+                }
+
+                // 热路径：队列和内核一一对应，尾部增量追加。
+                // 不 prepare()：正在播的那一首一秒都不该被打断。
+                QueueRules.AppendMode.Append -> {
+                    // 追加同样会触发 onMediaItemTransition(PLAYLIST_CHANGED)，
+                    // 而那个回调会清掉 A-B 循环和手选轨道——当前项根本没换，
+                    // 所以和删/移一样要保住这些状态。
+                    preservingCurrentItemState {
+                        _queue.value = queue + entries
+                        player.addMediaItems(entries.map(MediaItemMapper::toMediaItem))
+                    }
+                    publish()
+                    MspLog.d(TAG) { "队列尾部追加 ${entries.size} 条，现在 ${_queue.value.size} 条" }
+                }
+
+                // 队列还在、内核的播放列表已经对不上（被外部重置过）：只能按队列重建，
+                // 并且接着当前这一条的位置播——不同步的话之后所有下标操作都会错位。
+                QueueRules.AppendMode.Rebuild -> {
+                    setQueue(
+                        entries = queue + entries,
+                        startIndex = _currentIndex.value,
+                        playWhenReady = player.playWhenReady,
+                        resumePositionMs = trackedPositionMs.takeIf { it > 0L },
+                    )
+                    MspLog.d(TAG) { "队列与内核已不同步，按队列重建后再追加 ${entries.size} 条" }
+                }
+            }
+        }
+    }
+
     override fun togglePlayPause() {
         onMain {
             if (player.isPlaying) {
                 player.pause()
             } else {
-                // 播到结尾后 `play()` 是**无效**的：内核停在 STATE_ENDED，
-                // 不会自己回到开头。不先 seek 回去，用户会以为按钮坏了。
-                if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
-                ensureServiceStarted()
-                player.play()
+                // 内核可能停在 IDLE（解码失败、被停过）或 ENDED（播完了），
+                // 这两种状态上直接 `play()` 都是空操作，具体该补什么由规则决定。
+                startPlaybackNow()
             }
             publish()
         }
@@ -1274,8 +1360,8 @@ class ExoPlayerController(
             // 清手选轨道、写一条续播记录）。点的是当前这一条时同样走 seek，
             // 于是它自然成了「重播」（列表里那一行看起来「点不动」时最合理的反应）。
             player.seekToDefaultPosition(index)
-            ensureServiceStarted()
-            player.play()
+            // seek 本身不会把停在 IDLE 的内核救起来，仍然要走统一的开始逻辑。
+            startPlaybackNow()
             publish()
         }
     }
@@ -1377,9 +1463,8 @@ class ExoPlayerController(
 
     override fun resume() {
         onMain {
-            if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
-            ensureServiceStarted()
-            player.play()
+            // 和 togglePlayPause 的非播放分支完全同构：两条路径都得能救回 IDLE。
+            startPlaybackNow()
             publish()
         }
     }

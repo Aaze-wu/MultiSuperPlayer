@@ -117,6 +117,22 @@ class AppPlaybackViewModel(
     }
 
     /**
+     * 把 [entries] 追加到播放队列尾部，**不打断正在播的那一条**。
+     *
+     * 和 [startPlayback] 是两个动作，不能合并：多选里「播放」是「换一条队列，
+     * 从这一条开始放」，「加入播放队列」是「往后面排着」。前者要重开会话（用户
+     * 期望画面立刻换过去），后者连缓冲都不该重来——正在听的那一首一秒都不能断。
+     *
+     * 追加**不看**续播位置：那些条目要等播到它们的时候才该定位；现在就去读
+     * 「上次听到哪」既没有意义（读到的可能是几个月前的），也会让这个动作变成
+     * 「一个可能要等几百毫秒的挂起操作」，而界面上它必须立刻给反馈。
+     */
+    fun addToQueue(entries: List<MediaEntry>) {
+        if (entries.isEmpty()) return
+        controller.enqueue(entries)
+    }
+
+    /**
      * 迷你播放器要的三样东西。
      *
      * 它们是**转发**而不是把 `controller` 放开：一旦界面能拿到内核，就会有人
@@ -124,7 +140,6 @@ class AppPlaybackViewModel(
      * 就没有唯一答案了。只暴露只读的流和一个动作，比后面去查日志便宜得多。
      */
     val nowPlaying: StateFlow<MediaEntry?> get() = controller.currentEntry
-
     val playbackState: StateFlow<MspPlaybackState> get() = controller.state
 
     /**

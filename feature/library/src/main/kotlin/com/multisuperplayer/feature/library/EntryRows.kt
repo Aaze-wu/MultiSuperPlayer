@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.PlaylistAdd
+import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Deselect
 import androidx.compose.material.icons.outlined.Movie
@@ -237,6 +238,11 @@ internal val MEDIA_SELECTION_SAVER = listSaver<List<String>, String>(
  * [favoriteAll] 只说「选中项是不是全都已收藏」，用来决定星标是实心还是空心：
  * 空心的意思是「点下去会收藏」，实心的意思是「点下去会取消」。同一个按钮做两件事
  * 必须先在视觉上说出来，否则用户以为自己在收藏，实际取消了。
+ *
+ * [onAddToQueue] 只有浏览页真的接了（那儿有“正在听一首、同时整理目录”的场景）。
+ * 媒体库页与最近播放页不传，默认空动作——但按钮**照样不画第二个**：这三个页面
+ * 共用同一个图标排布，多一个少一个会让“同样的动作在不同页位置不同”。所以它是
+ * 可选参数而不是按页面分支。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -250,6 +256,8 @@ internal fun SelectionTopBar(
     onFavorite: () -> Unit,
     onPlay: () -> Unit,
     favoriteAll: Boolean = false,
+    /** 传 null = 这个页面不提供“加入队列”（操作条上不画它）。 */
+    onAddToQueue: (() -> Unit)? = null,
 ) {
     TopAppBar(
         title = { Text(stringResource(R.string.msp_library_selection_count, count)) },
@@ -288,6 +296,16 @@ internal fun SelectionTopBar(
                         if (favoriteAll) R.string.msp_favorites_remove else R.string.msp_favorites_add,
                     ),
                 )
+            }
+            // 队列放在“播放”旁边：两个都是“要不要现在放”的决定，
+            // 一个换成这一批、一个排在正在听的那条后面。放得太远会被当成又一种收藏。
+            if (onAddToQueue != null) {
+                IconButton(onClick = onAddToQueue) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.QueueMusic,
+                        contentDescription = stringResource(R.string.msp_library_add_to_queue),
+                    )
+                }
             }
             IconButton(onClick = onPlay) {
                 Icon(

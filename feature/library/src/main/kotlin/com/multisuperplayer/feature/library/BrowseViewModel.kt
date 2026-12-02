@@ -212,7 +212,12 @@ class BrowseViewModel(
             BrowseUiState(
                 roots = roots,
                 trail = current.trail,
-                content = shown.content,
+                // 不能直接写 `shown.content`：`nav`（用户点一下就变）和 `snapshot`
+                // （要跑完 flatMapLatest 才变）**不是同时到达的**，切目录那一帧会
+                // 出现「新目录的 trail + 旧目录的条目」。那不只是闪一下旧文件：
+                // `DirectoryList` 会拿旧条目数去夹新目录的滚动位置并写回去，
+                // 把记录改坏。判据与理由见 `BrowseContentRules`。
+                content = BrowseContentRules.contentFor(current.trail, shown.trail, shown.content),
                 sort = current.sort,
                 showHidden = current.showHidden,
                 folderCounts = counts,
@@ -370,6 +375,41 @@ class BrowseViewModel(
 
     private fun publish(text: MspText) {
         _message.value = UiMessage(text = text, nonce = messageNonce.incrementAndGet())
+    }
+
+    /**
+     * 多选「加入播放队列」之后的反馈。
+     *
+     * 这个动作**不经过数据层**（它只是往播放器队列后面排），所以没有「读回来
+     * 到底加进去了几条」这回事——界面上的数字就是移交给播放器的那个数字。
+     * 之所以仍要走这一条 [publish]：用户点完图标如果不给反馈，就只能靠去播放页
+     * 翻队列才能确认生效；而这个 ViewModel 恰好已经有现成的一次性提示通道
+     * （含 [UiMessageRules] 那套「显示完才清」的处理）。
+     *
+     * 界面那一侧已经挡掉了空选择，这里再判一次是为了**不显示「已加入队列 0 项」**
+     * ——那是一条比不给反馈更让人困惑的提示。
+     */
+    fun reportAddedToQueue(count: Int) {
+        if (count <= 0) return
+        publish(MspText.Res(R.string.msp_library_added_to_queue, count))
+    }
+
+    /**
+     * 消费掉一条已经显示过的提示（界面在 `showSnackbar` 返回后调用，正常结束和被取消
+     * 都要调）。
+     *
+     * 本 ViewModel 是 **Activity 作用域**的，会活过浏览页的销毁重建，所以提示不清就会
+     * 在每次切回浏览标签时被重放（见 [UiMessageRules]）。
+     *
+     * @param shownNonce 刚显示完的那条的序号；传 null 表示「无条件清空」（页面销毁兜底）。
+     */
+    fun dismissMessage(shownNonce: Long? = null) {
+        if (shownNonce == null) {
+            _message.value = null
+            return
+        }
+        // 只在「还是同一条」时清：显示期间可能已经来了新提示，无条件清会把它吃掉。
+        if (UiMessageRules.shouldClear(_message.value, shownNonce)) _message.value = null
     }
 
     /**

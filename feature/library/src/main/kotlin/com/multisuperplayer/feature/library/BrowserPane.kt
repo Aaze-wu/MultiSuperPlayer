@@ -136,6 +136,7 @@ internal fun DirectoryBrowser(
                     onFavorite = selection.onFavorite,
                     favoriteAll = selection.favoriteAll,
                     onPlay = selection.onPlay,
+                    onAddToQueue = selection.onAddToQueue,
                 )
             } else {
                 TopAppBar(

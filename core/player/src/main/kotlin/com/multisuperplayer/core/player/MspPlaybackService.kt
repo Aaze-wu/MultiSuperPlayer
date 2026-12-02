@@ -46,6 +46,7 @@ class MspPlaybackService : MediaSessionService(), KoinComponent {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
 
         val session = MediaSession.Builder(this, controller.player)
             .setId(SESSION_ID)
@@ -106,6 +107,9 @@ class MspPlaybackService : MediaSessionService(), KoinComponent {
         // 这类崩溃只在"暂停→划掉→回来"这个路径上出现，非常难复现。
         mediaSession?.release()
         mediaSession = null
+        // 先置 false 再交回父类：这个字段是控制器判断「要不要再 startService」
+        // 的唯一依据，晚一行写就会留下一个「服务已经没了、但别人以为还在」的窗口。
+        isRunning = false
         super.onDestroy()
     }
 
@@ -147,6 +151,28 @@ class MspPlaybackService : MediaSessionService(), KoinComponent {
 
         /** 固定通知 id：同时只会有一个播放通知。 */
         const val NOTIFICATION_ID = 1001
+
+        /**
+         * 服务当前是否活着（进程内镜像，唯一来源）。
+         *
+         * 为什么不能由调用方自己记一个布尔：服务**会被别人停掉**，而且不止一条路。
+         * Media3 自己在两种情况下会 `stopSelf()`——`onStartCommand` 收到一条无法
+         * 归属任何会话的启动 Intent（例如通知被划掉之后那条 dismissal Intent），
+         * 以及 `onTaskRemoved` 里「确实没在播」。系统回收、用户从设置里强行停止
+         * 也都走 `onDestroy`。
+         *
+         * 调用方（`ExoPlayerController`）过去用一个私有布尔缓存「我上次启动成功了」，
+         * 于是这些外部停止全都看不见：布尔永远是 true，`ensureServiceStarted()`
+         * 永远提前返回，`addSession()` 再也不会执行。症状是「能出声，但通知栏、
+         * 锁屏、耳机线控全部失效」，而没有任何错误日志——判断依据错了，代码本身
+         * 每一步都是对的。
+         *
+         * 由服务自己在 [onCreate] / [onDestroy] 里写这个字段，就只有一个写者、
+         * 而且写的是**真实状态**而不是意图。
+         */
+        @Volatile
+        internal var isRunning: Boolean = false
+            private set
 
         private const val SESSION_ID = "msp_playback_session"
     }
