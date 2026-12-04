@@ -27,9 +27,12 @@ import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FolderOff
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.Checkbox
@@ -43,6 +46,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -66,6 +70,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.multisuperplayer.core.data.browser.BrowserContent
+import com.multisuperplayer.core.data.browser.BrowserSearchHit
 import com.multisuperplayer.core.data.browser.BrowserSort
 import com.multisuperplayer.core.data.browser.BrowserTrail
 import com.multisuperplayer.core.data.subtitle.subtitleFileExtensions
@@ -89,6 +94,13 @@ import com.multisuperplayer.core.ui.text.string
  * 合成一句的话，用户会去授权一个根本没坏的地方。
  *
  * [selection] 是这一页的多选接线：`mode` 为真时顶栏换成操作条、行前面出现勾选框。
+ *
+ * ## 搜索是同一个页面的第三个形态
+ *
+ * 打开搜索（[search]`.active`）时顶栏换成输入框、面包屑和「共 N 项」换成搜索标题，
+ * 列表换成命中项。**做成同一个页面而不是新路由**，理由和「来源清单 / 目录内容」
+ * 合成一个页面一样：返回键必须是逐级的，搜索只是当前这层的一个局部状态，
+ * 按返回应该先退出搜索回到目录列表（见 `BrowseRoute` 里最后一个 `BackHandler`）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -102,9 +114,14 @@ internal fun DirectoryBrowser(
     modifier: Modifier = Modifier,
     selection: BrowserSelection = BrowserSelection(),
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    /** 搜索状态。`active == false` 时整套搜索界面都不参与。 */
+    search: BrowseSearchUiState = BrowseSearchUiState(),
     /** 当前目录是否已收藏（顶栏那颗星是实心还是空心）。 */
     folderFavorited: Boolean = false,
     onToggleFolderFavorite: () -> Unit = {},
+    onSearchOpen: () -> Unit = {},
+    onSearchQueryChange: (String) -> Unit = {},
+    onSearchClose: () -> Unit = {},
     onUp: () -> Unit = {},
     onEnterDirectory: (BrowserEntry) -> Unit = {},
     onOpenCrumb: (Int) -> Unit = {},
@@ -125,8 +142,9 @@ internal fun DirectoryBrowser(
         // 来源清单是另一个 Scaffold，挂在那边会在进目录后被遮住。
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            if (selection.mode) {
-                SelectionTopBar(
+            when {
+                selection.mode -> {
+                    SelectionTopBar(
                     count = selection.count,
                     allSelected = selection.allSelected,
                     onExit = selection.onExit,
@@ -138,7 +156,15 @@ internal fun DirectoryBrowser(
                     onPlay = selection.onPlay,
                     onAddToQueue = selection.onAddToQueue,
                 )
-            } else {
+                }
+                // 搜索态在顶栏里直接换成一个输入框：弹一个对话框会把刚看到的目录
+                // 内容遮住，而搜索的第一件事恰恰是「对照着目录找名字」。
+                search.active -> SearchTopBar(
+                    query = search.query,
+                    onQueryChange = onSearchQueryChange,
+                    onClose = onSearchClose,
+                )
+                else -> {
                 TopAppBar(
                     title = {
                         Text(
@@ -189,6 +215,15 @@ internal fun DirectoryBrowser(
                                 },
                             )
                         }
+                        // 搜索排在收藏和排序**之间**：它是「在当前位置找东西」，
+                        // 和排序同属「怎么看这一层」，但用得比排序少；
+                        // 最外面那个位置留给偶尔才做一次的收藏。
+                        IconButton(onClick = onSearchOpen) {
+                            Icon(
+                                imageVector = Icons.Outlined.Search,
+                                contentDescription = stringResource(R.string.msp_browser_search),
+                            )
+                        }
                         IconButton(onClick = { menuOpen = true }) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.Sort,
@@ -205,47 +240,262 @@ internal fun DirectoryBrowser(
                         )
                     },
                 )
+                }
             }
         },
     ) { padding ->
         Column(modifier = Modifier.padding(padding).fillMaxSize()) {
-            // 面包屑和「共 N 项」放在同一行：数字贴右边，滚面包屑时它不跟着跑。
-            // 塞进面包屑那一行里当最后一项会变成「深层目录看不到总数」。
-            val totalCount = (content as? BrowserContent.Ready)?.totalCount
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CrumbRow(
-                    trail = trail,
-                    onOpenCrumb = onOpenCrumb,
-                    modifier = Modifier.weight(1f),
-                )
-                // 0 项的时候不写「共 0 项」：下面已经有一句「这个文件夹是空的」，
-                // 两个数字叠在一起只是噪音。
-                if (totalCount != null && totalCount > 0) {
-                    Text(
-                        text = stringResource(R.string.msp_browser_count_total, totalCount),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        // start 侧也留白：面包屑滚到头时文字是**贴着**自己那块区域
-                        // 右边缘画的，没有这段间距就和「共 N 项」糊成一句
-                        // （实测「测试目录一二三四五六七共 2 项」）。
-                        modifier = Modifier.padding(start = 8.dp, end = 12.dp),
+            if (search.active) {
+                // 搜索时**不画面包屑**：命中项可能来自树里任何一个角落，
+                // 「我现在在哪个目录」这句话在结果列表上不成立了（行副标题自己会写）。
+                // 这一行改报搜索进度 / 命中数。
+                SearchHeader(search = search)
+            } else {
+                // 面包屑和「共 N 项」放在同一行：数字贴右边，滚面包屑时它不跟着跑。
+                // 塞进面包屑那一行里当最后一项会变成「深层目录看不到总数」。
+                val totalCount = (content as? BrowserContent.Ready)?.totalCount
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CrumbRow(
+                        trail = trail,
+                        onOpenCrumb = onOpenCrumb,
+                        modifier = Modifier.weight(1f),
                     )
+                    // 0 项的时候不写「共 0 项」：下面已经有一句「这个文件夹是空的」，
+                    // 两个数字叠在一起只是噪音。
+                    if (totalCount != null && totalCount > 0) {
+                        Text(
+                            text = stringResource(R.string.msp_browser_count_total, totalCount),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            // start 侧也留白：面包屑滚到头时文字是**贴着**自己那块区域
+                            // 右边缘画的，没有这段间距就和「共 N 项」糊成一句
+                            // （实测「测试目录一二三四五六七共 2 项」）。
+                            modifier = Modifier.padding(start = 8.dp, end = 12.dp),
+                        )
+                    }
                 }
             }
             HorizontalDivider()
-            BrowserBody(
-                content = content,
-                // 这一层是谁：滚动位置就按它记。用 `trail.current.ref` 而不是路径，
-                // 理由见 `BrowserScrollMemory`。
-                directoryRef = trail.current.ref,
-                scrollPositionOf = scrollPositionOf,
-                onScrollPositionChanged = onScrollPositionChanged,
-                folderCounts = folderCounts,
+            if (search.active) {
+                SearchBody(
+                    search = search,
+                    selection = selection,
+                    onEnterDirectory = onEnterDirectory,
+                    onOpenFile = onOpenFile,
+                    onOpenSubtitle = onOpenSubtitle,
+                    onClear = { onSearchQueryChange("") },
+                )
+            } else {
+                BrowserBody(
+                    content = content,
+                    // 这一层是谁：滚动位置就按它记。用 `trail.current.ref` 而不是路径，
+                    // 理由见 `BrowserScrollMemory`。
+                    directoryRef = trail.current.ref,
+                    scrollPositionOf = scrollPositionOf,
+                    onScrollPositionChanged = onScrollPositionChanged,
+                    folderCounts = folderCounts,
+                    selection = selection,
+                    onEnterDirectory = onEnterDirectory,
+                    onOpenFile = onOpenFile,
+                    onOpenSubtitle = onOpenSubtitle,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 搜索态的顶栏：一个输入框 + 一个退出按钮。
+ *
+ * 退出按钮用返回箭头而不是叉：它做的事和系统返回键**完全一样**（退出搜索、
+ * 回到目录列表），两个图标表示同一件事只会让人猜「这个叉是不是只清空文字」。
+ * 真正的「清空文字」由输入框自己的尾巴图标负责。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SearchTopBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    TopAppBar(
+        navigationIcon = {
+            IconButton(onClick = onClose) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = stringResource(R.string.msp_browser_search_close),
+                )
+            }
+        },
+        title = {
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text(text = stringResource(R.string.msp_browser_search_hint)) },
+                singleLine = true,
+                leadingIcon = {
+                    Icon(imageVector = Icons.Outlined.Search, contentDescription = null)
+                },
+                // 只有真有字的时候才给这个按钮：空输入框上挂一个点了没用的叉，
+                // 看起来像「搜索出错了」。
+                trailingIcon = if (query.isEmpty()) {
+                    null
+                } else {
+                    {
+                        IconButton(onClick = { onQueryChange("") }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = stringResource(R.string.msp_browser_search_clear),
+                            )
+                        }
+                    }
+                },
+            )
+        },
+    )
+}
+
+/**
+ * 搜索时面包屑那一行的替身：报进度或报命中数，**只报一件事**。
+ *
+ * 「已搜索 N 个文件夹…」而不是「找到 N 项」的原因是：递归搜索要跑一会儿，
+ * 而在这段时间里命中数完全可能就是 0——一直显示「找到 0 项」等于告诉用户
+ * 「没有」，可它其实还在找。先报「做了什么」，找到之后才报「结果是什么」。
+ */
+@Composable
+private fun SearchHeader(search: BrowseSearchUiState) {
+    val result = search.result
+    val text = when {
+        // 防抖窗口里 result 还是上一轮的值（甚至是 null），都不该显示数字。
+        search.query.isBlank() -> ""
+        result == null -> ""
+        !result.finished -> stringResource(
+            R.string.msp_browser_search_progress,
+            result.visitedDirectories,
+        )
+        else -> stringResource(R.string.msp_browser_search_found, result.hits.size)
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            modifier = Modifier.padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+        )
+    }
+}
+
+/**
+ * 搜索结果区。
+ *
+ * 五个出口各不相同，合并任意两个都会说出错话：
+ *
+ * - 还没输关键词 → 「输一个关键词」（不能当成「正在搜索」，那会一直转圈）；
+ * - 防抖窗口 / 刚开始搜 → 转圈（否则会先闪一下「没有找到」，而它其实还没开始找）；
+ * - 搜到了东西 → 列表；
+ * - 搜完了确实没有 → 「没有找到」+ 一个能自己走出去的按钮；
+ * - 撞了上限 → 结果下面补一句「还有可能有更多」，不能把残缺结果说成全部。
+ */
+@Composable
+private fun SearchBody(
+    search: BrowseSearchUiState,
+    selection: BrowserSelection,
+    onEnterDirectory: (BrowserEntry) -> Unit,
+    onOpenFile: (BrowserEntry) -> Unit,
+    onOpenSubtitle: (BrowserEntry) -> Unit,
+    onClear: () -> Unit,
+) {
+    val result = search.result
+    when {
+        search.query.isBlank() -> EmptyState(
+            icon = Icons.Outlined.Search,
+            title = stringResource(R.string.msp_browser_search_idle_title),
+            description = stringResource(R.string.msp_browser_search_idle_desc),
+        )
+
+        result == null || (result.hits.isEmpty() && !result.finished) ->
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+
+        result.hits.isEmpty() -> EmptyState(
+            icon = Icons.Outlined.SearchOff,
+            title = stringResource(R.string.msp_browser_search_empty_title),
+            description = stringResource(R.string.msp_browser_search_empty_desc),
+            actionLabel = stringResource(R.string.msp_browser_search_clear),
+            onAction = onClear,
+        )
+
+        else -> Column(modifier = Modifier.fillMaxSize()) {
+            if (result.truncated) {
+                Banner(
+                    icon = Icons.Outlined.Info,
+                    text = stringResource(R.string.msp_browser_search_truncated),
+                    container = MaterialTheme.colorScheme.surfaceVariant,
+                    content = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            SearchResultList(
+                hits = result.hits,
+                query = search.query,
                 selection = selection,
+                onEnterDirectory = onEnterDirectory,
+                onOpenFile = onOpenFile,
+                onOpenSubtitle = onOpenSubtitle,
+            )
+        }
+    }
+}
+
+/**
+ * 命中项列表。和 [DirectoryList] 刻意**不共用**：
+ *
+ * 1. 那一列按「目录的 `ref`」记滚动位置（[onScrollPositionChanged]），而结果列表
+ *    每一轮的条目集合都不同。混用会把同一个 `ref` 既当成「那个目录停在哪一行」
+ *    又当成「上一次搜索结果停在哪一行」，两边互相覆盖——这正是 v1.4.15 修过的
+ *    那类脏帧问题，不能重新引入一遍。
+ * 2. 结果变短变长都由输入变化驱动，位置只能是「回到顶部」，不需要记忆。
+ *
+ * key 用 `parentPath + ref` 而不是裸 `ref`：同一个文档在 SAF 里可能被多个父级
+ * 指向（同一份内容两个入口），裸 `ref` 重复时 `LazyColumn` 会直接崩。
+ */
+@Composable
+private fun SearchResultList(
+    hits: List<BrowserSearchHit>,
+    query: String,
+    selection: BrowserSelection,
+    onEnterDirectory: (BrowserEntry) -> Unit,
+    onOpenFile: (BrowserEntry) -> Unit,
+    onOpenSubtitle: (BrowserEntry) -> Unit,
+) {
+    val listState = rememberLazyListState()
+    // 换了关键词就回到顶部：用户改了词是在问另一个问题，不是在同一次结果里往下翻。
+    // 结果是流式追加的，本条 effect 只在 `query` 变化时重跑，追加时不会把列表拽回去。
+    LaunchedEffect(query) { listState.scrollToItem(0) }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+        items(
+            items = hits,
+            key = { hit -> "${hit.parentPath}\u0000${hit.entry.ref}" },
+        ) { hit ->
+            BrowserEntryRow(
+                entry = hit.entry,
+                // 结果行不显示子项数量：那是「这个目录里有多少项」，而这里的行是
+                // 「命中」，两者在同一行里挨着出现只会读成「这个目录命中了几项」。
+                folderCount = null,
+                // 空字符串表示「就在搜索的起点这一层」，那时没有可写的相对路径。
+                parentPath = hit.parentPath.ifEmpty { null },
+                selected = hit.entry.mediaId in selection.ids,
+                selectionMode = selection.mode,
+                onToggleSelection = { selection.onToggle(hit.entry.mediaId) },
                 onEnterDirectory = onEnterDirectory,
                 onOpenFile = onOpenFile,
                 onOpenSubtitle = onOpenSubtitle,
@@ -586,6 +836,13 @@ private fun BrowserEntryRow(
     entry: BrowserEntry,
     /** 子文件夹的直接子项数量；null = 还没数出来 / 数不出来，不显示。 */
     folderCount: Int?,
+    /**
+     * 这一项所在的相对路径（搜索结果用）。null = 不显示副标题。
+     *
+     * 目录列表里恒为 null——那一页每一行都在同一个目录下，把同一个路径重复写 N 遍
+     * 只是噪音；而搜索结果跨了几十个目录，**不写路径就分不清重名的文件**。
+     */
+    parentPath: String? = null,
     selected: Boolean,
     selectionMode: Boolean,
     onToggleSelection: () -> Unit,
@@ -683,6 +940,21 @@ private fun BrowserEntryRow(
                     page = TitleScrollPage.BROWSE,
                     selected = selected,
                 )
+            },
+            // 搜索结果的路径副标题。单行 + 省略：路径一定比这一行宽，
+            // 让它换行会把每一行撑成两倍高、一屏只能看三四条结果。
+            supportingContent = if (parentPath == null) {
+                null
+            } else {
+                {
+                    Text(
+                        text = parentPath,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             },
             // 后缀用大写显示：它在视觉上是「标签」而不是句子的一部分，
             // 而且在小字号下大写比小写更容易和文件名分开。

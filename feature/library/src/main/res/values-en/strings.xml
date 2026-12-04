@@ -169,6 +169,23 @@
     <string name="msp_browser_up">Up one level</string>
     <string name="msp_browser_back_sources">Back to sources</string>
 
+    <!-- Recursive search. It matches file names and parent folder names, so the hint mentions both. -->
+    <string name="msp_browser_search">Search</string>
+    <string name="msp_browser_search_hint">Search names of files or folders</string>
+    <string name="msp_browser_search_close">Close search</string>
+    <!-- Count shown while searching. Distinct from "%1$d items", which counts direct children. -->
+    <string name="msp_browser_search_found">%1$d results</string>
+    <!-- The walk takes seconds, so report folders visited: a hit count can stay at zero the whole time. -->
+    <string name="msp_browser_search_progress">Searched %1$d folders…</string>
+    <string name="msp_browser_search_empty_title">No matching files</string>
+    <string name="msp_browser_search_empty_desc">Try a different keyword, or clear the search to go back to this folder.</string>
+    <string name="msp_browser_search_clear">Clear search</string>
+    <!-- Search is open but nothing has been typed yet. Must stay distinct from "no results". -->
+    <string name="msp_browser_search_idle_title">Search this source</string>
+    <string name="msp_browser_search_idle_desc">Type a keyword to search every folder under this source. File names and parent folder names are both matched.</string>
+    <!-- Shown when a cap (500 hits / 4000 folders / 16 levels) stopped the walk short. -->
+    <string name="msp_browser_search_truncated">The search did not go through every folder, so there may be more results</string>
+
     <!-- ==== Export (recently played / playlists) ==== 见 values/strings.xml 的说明：
          两个模块的同名 string 会静默覆盖，所以这里的键名带 `_result_`。 -->
     <string name="msp_playlists_export_open">Export this playlist</string>

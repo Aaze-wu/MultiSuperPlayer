@@ -7,7 +7,9 @@ import com.multisuperplayer.core.model.text.MspText
 import com.multisuperplayer.core.data.browser.BrowserContent
 import com.multisuperplayer.core.data.browser.BrowserRepository
 import com.multisuperplayer.core.data.browser.BrowserRoot
+import com.multisuperplayer.core.data.browser.BrowserSearchResult
 import com.multisuperplayer.core.data.browser.BrowserSort
+import com.multisuperplayer.core.data.browser.BrowserSourceKind
 import com.multisuperplayer.core.data.browser.BrowserTrail
 import com.multisuperplayer.core.data.browser.StorageAccess
 import com.multisuperplayer.core.data.favorites.Favorite
@@ -20,12 +22,14 @@ import com.multisuperplayer.core.model.BrowserEntry
 import com.multisuperplayer.core.model.MediaEntry
 import com.multisuperplayer.core.model.Playlist
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.first
@@ -83,6 +87,44 @@ data class BrowseUiState(
 }
 
 /**
+ * 浏览页的**搜索**状态。
+ *
+ * ## 为什么不并进 [BrowseUiState]
+ *
+ * 它变化的速度和 [BrowseUiState] 完全不是一个量级：那边一次目录操作变化一次，
+ * 这边每敲一个字变一次、而且搜索途中每看过几个文件夹就要跟着发一次进度。
+ * 并进同一个 `combine` 有两个代价：搜索期间整棵目录状态跟着重新拼一遍，
+ * 以及 `combine` 从五元组变成六元组——`Kotlin` 没有六元组，只能让每一步都去
+ * 手工配对，类型全丢。项目里 [BrowseViewModel.message]、`playlists` 已经是
+ * 独立的 flow，这里跟着它们走。
+ *
+ * ## 三个字段撑起全部四种画面
+ *
+ * - `active == false` → 目录列表（搜索那一套完全不参与）。
+ * - `active == true && query` 为空 → 「输入关键词开始搜索」。
+ * - `active == true && result == null` → 防抖窗口内（用户还在打字）。
+ * - `active == true && result != null` → 看 [result] 自己：`finished` 决定
+ *   「还在搜」还是「搜完了」。
+ */
+data class BrowseSearchUiState(
+    /** 搜索框是否打开。打开后顶栏换成输入框，列表换成结果。 */
+    val active: Boolean = false,
+    val query: String = "",
+    /**
+     * 最新一次快照；null = 还没有可显示的结果（查询词为空，或正在等用户停手）。
+     *
+     * **不能把它当成「没有命中」**：那要看 `result?.finished == true && hits.isEmpty()`。
+     */
+    val result: BrowserSearchResult? = null,
+) {
+    /** 正在搜，结果还会变。界面据此画进度、并且不把空列表说成「没找到」。 */
+    val searching: Boolean get() = result?.finished == false
+
+    /** 搜完了，一条都没有。 */
+    val empty: Boolean get() = result?.finished == true && result.hits.isEmpty()
+}
+
+/**
  * 导航相关的三个输入。
  *
  * 单独包一层是为了能用一次 `combine` 把「当前位置 / 排序 / 隐藏开关」搬成单个对象，
@@ -105,6 +147,20 @@ private data class BrowseNav(
 private data class BrowseSnapshot(
     val trail: BrowserTrail?,
     val content: BrowserContent,
+)
+
+/**
+ * 一次搜索的全部输入。
+ *
+ * 它是**去重后的判据**：只包含真的会让结果变化的四样东西，所以「打了一个字又删掉」
+ * 这类操作不会触发一次新的全树走查（`flatMapLatest` 只在值真的变了才重订阅）。
+ * 尤其不能把整个 [BrowseNav] 塞进来——排序变了那次搜索的结果一个字都不会变。
+ */
+private data class BrowseSearchTarget(
+    val kind: BrowserSourceKind,
+    val rootRef: String,
+    val query: String,
+    val showHidden: Boolean,
 )
 
 /**
@@ -229,6 +285,97 @@ class BrowseViewModel(
             initialValue = BrowseUiState(),
         )
 
+    private val searchActive = MutableStateFlow(false)
+    private val searchQuery = MutableStateFlow("")
+
+    /**
+     * 这一次搜索要搜哪儿、搜什么。null = 不该搜（没打开搜索框 / 还在来源清单 / 查询词是空的）。
+     */
+    private val searchTarget: Flow<BrowseSearchTarget?> =
+        combine(searchActive, searchQuery, nav) { active, query, current ->
+            val trail = current.trail
+            when {
+                !active || trail == null || query.isBlank() -> null
+                // 搜的是**这个来源的整棵树**，所以起点取第一段面包屑的 ref，
+                // 而不是当前目录：用户要的是「在整个内部存储里找」，不是「在这个文件夹里找」。
+                else -> BrowseSearchTarget(
+                    kind = trail.kind,
+                    rootRef = trail.crumbs.first().ref,
+                    query = query.trim(),
+                    showHidden = current.showHidden,
+                )
+            }
+        }
+
+    /**
+     * 递归搜索的结果流。没有可搜的目标时发 null（界面据此区分「还没搜」和「搜完了」）。
+     *
+     * 前面那个 `delay` 是**防抖**：搜索要真的走一棵树，每敲一个键都走一遍的话，
+     * 打到第三个字时前两轮还在跑（云盘 provider 上一次 `list` 就几百毫秒），
+     * 结果就是输入框越打越卡、而且中间那些轮的进度会轮着闪。
+     * 停下 300ms 才开始搜，中途改词则由 `flatMapLatest` 取消上一轮。
+     */
+    private val searchResult: Flow<BrowserSearchResult?> = searchTarget.flatMapLatest { target ->
+        if (target == null) {
+            flowOf(null)
+        } else {
+            flow {
+                delay(SEARCH_DEBOUNCE_MS)
+                emitAll(
+                    browser.search(
+                        kind = target.kind,
+                        rootRef = target.rootRef,
+                        query = target.query,
+                        showHidden = target.showHidden,
+                    ),
+                )
+            }
+        }
+    }
+
+    /** 搜索状态，见 [BrowseSearchUiState]。界面单独收它，理由写在那个类上。 */
+    val search: StateFlow<BrowseSearchUiState> =
+        combine(searchActive, searchQuery, searchResult) { active, query, result ->
+            // 关掉搜索框之后一律当成「没有结果」：留着上一轮的结果会让下一次
+            // 打开搜索框时先闪一屏过期内容，而输入框是空的。
+            BrowseSearchUiState(active = active, query = query, result = result.takeIf { active })
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = BrowseSearchUiState(),
+        )
+
+    /** 打开搜索框（顶栏的搜索图标）。本身不发起搜索——查询词还是空的。 */
+    fun openSearch() {
+        searchActive.value = true
+    }
+
+    fun setSearchQuery(value: String) {
+        searchQuery.value = value
+    }
+
+    /**
+     * 关掉搜索框，回到目录列表。
+     *
+     * 同时清空查询词：留着它会让「下次打开搜索框」先看到上一次的词和上次的结果，
+     * 而用户按搜索图标的意图是「搜一个新的东西」。
+     */
+    fun closeSearch() {
+        searchActive.value = false
+        searchQuery.value = ""
+    }
+
+    /**
+     * 只要搜索还开着就收起来。用在所有「位置变了」的入口上。
+     *
+     * 不这么做的后果：从搜索结果点进一个文件夹、或者跳到别处之后，搜索框还挂着旧词，
+     * 而底下已经换了内容——用户会以为面前这份结果属于新位置。
+     * 加判据是为了不白白写一次 StateFlow（关着的时候什么都不用做）。
+     */
+    private fun dropSearch() {
+        if (searchActive.value) closeSearch()
+    }
+
     /**
      * 当前目录里每个子文件夹的条目数，一次问一个。
      *
@@ -252,6 +399,7 @@ class BrowseViewModel(
 
     /** 从来源清单里的一行开始浏览。 */
     fun enterSource(root: BrowserRoot) {
+        dropSearch()
         trail.value = BrowserTrail.root(root)
     }
 
@@ -260,6 +408,9 @@ class BrowseViewModel(
         // 判据放在这里而不是只靠界面：列表行与点击目标在滚动时可能错位，
         // 而「进了个文件」在界面上只表现为一列空白，很难回头找原因。
         if (!entry.isDirectory) return
+        // 从搜索结果点进一个文件夹 = 用户已经不打算继续用这份结果了。
+        // 收起搜索框，否则他会进到一个新目录里却还看着「搜索命中的文件清单」。
+        dropSearch()
         trail.value = trail.value?.enter(entry)
     }
 
@@ -278,6 +429,7 @@ class BrowseViewModel(
 
     /** 无条件回到来源清单（面包屑最左端那个按钮）。 */
     fun leaveSource() {
+        dropSearch()
         trail.value = null
     }
 
@@ -451,6 +603,8 @@ class BrowseViewModel(
      * 而它正是用户从收藏页点过来时唯一能看到的「为什么进去是空的」。
      */
     fun openFavoriteFolder(favorite: Favorite.Folder) {
+        // 位置整条换掉，旧搜索的基准（起点 ref）已经不成立了。
+        dropSearch()
         val target = favorite.toTrail()
         trail.value = target
         viewModelScope.launch {
@@ -479,5 +633,13 @@ class BrowseViewModel(
          * 太短会在频繁切页时反复重读 DataStore 和卷列表。
          */
         const val STOP_TIMEOUT_MS = 5_000L
+
+        /**
+         * 输入停下多久才开始真的搜。
+         *
+         * 比一个熟练手的连打间隔（150~250ms）长一点：太短等于没防抖，太长会让
+         * 「打完最后一个字」到「出结果」之间有一段明显的空等。
+         */
+        const val SEARCH_DEBOUNCE_MS = 300L
     }
 }

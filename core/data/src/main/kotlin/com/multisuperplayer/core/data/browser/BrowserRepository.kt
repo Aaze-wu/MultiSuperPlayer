@@ -91,6 +91,34 @@ class BrowserRepository(
     suspend fun count(kind: BrowserSourceKind, ref: String): Int? =
         withContext(dispatchers.io) { sourceOf(kind).count(ref) }
 
+    /**
+     * 在 [kind] 这个来源的 [rootRef] 下面**递归**搜索 [query]。
+     *
+     * 搜的是整棵树（用户要的就是这个：在「内部存储」里找一部片不该先自己
+     * 猜它在哪个文件夹），所以第一个参数是**根的 ref** 而不是 `trail`——
+     * 界面传 `trail.crumbs.first().ref`，结果里的路径也以它为基准。
+     *
+     * 它返回的是一个**会多次发值**的 flow：递归搜索要几秒，期间必须能说出
+     * 「已搜索 N 个文件夹」。每次发一份 [BrowserSearchResult] 快照，
+     * 见它自己的注释。取消靠收集方（换关键词 / 关搜索框 / 离开页面）——
+     * 上一轮被取消的走查不会有一次半路的结果盖在新结果上。
+     *
+     * 走查逻辑本身在 `searchTree` 里，不在这个类里：这里只负责挑来源。
+     * 那个函数能在 `FileSystemSource` 上真跑，所以它有单测覆盖；
+     * 写在 `BrowserRepository` 里就只能靠手点。
+     */
+    fun search(
+        kind: BrowserSourceKind,
+        rootRef: String,
+        query: String,
+        showHidden: Boolean,
+    ): Flow<BrowserSearchResult> = searchTree(
+        source = sourceOf(kind),
+        rootRef = rootRef,
+        query = query,
+        showHidden = showHidden,
+    ).flowOn(dispatchers.io)
+
     private fun buildRoots(trees: List<SafTreeInfo>): List<BrowserRoot> = BrowserRoots.build(
         volumes = storage.volumes(),
         fileSystemSupported = storage.supported(),

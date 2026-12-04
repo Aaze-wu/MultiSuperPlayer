@@ -117,8 +117,12 @@ plugins {
 // ③bug 3（快速进出子目录时滚动位置偶发错乱 ⇒ `BrowseContentRules` 挡住「新目录 + 旧条目」那一帧）；
 // ④`todo/thinks.txt` 1（多选后「加入播放队列」，追加而不是重建会话）。
 // 同样不动数据格式、不加权限。
+// 1.4.16 给浏览页加递归关键词搜索（`BrowserSearch.kt`）：文件名与上级文件夹名都参与匹配，
+// 走查有上限（500 条结果 / 4000 个目录 / 16 层）并在中途发进度。另修一处返回键行为——
+// 搜索态下若已多选，返回先取消选中、再退出搜索（原先直接退掉整个搜索，关键词与结果全丢）。
+// 只改浏览页，不动数据格式、不加权限。
 
-val appVersionName: String = "1.4.15"
+val appVersionName: String = "1.4.16"
 
 /** 去掉预发行后缀的数值部分（`0.6.1-alpha.1` → `0.6.1`）。 */
 val appVersionCore: String = appVersionName.substringBefore('-').trim()

@@ -123,6 +123,7 @@ fun BrowseRoute(
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val favorites by viewModel.favorites.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
+    val search by viewModel.search.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -144,7 +145,15 @@ fun BrowseRoute(
     var pickerOpen by rememberSaveable { mutableStateOf(false) }
 
     val browsed = (state.content as? BrowserContent.Ready)?.entries.orEmpty()
-    val selectable = remember(browsed) { selectableMedia(browsed) }
+    // 「可播清单」必须跟着**当前屏上那张清单**走，而不是永远是当前目录。
+    // 搜索时屏上是命中项（可能来自几十个不同目录），若仍然拿目录清单来算：
+    // 勾选框点了不亮（那个 id 不在 `selectable` 里）、「播放」也会播到屏外的东西。
+    val visible = if (search.active) {
+        search.result?.hits?.map { it.entry }.orEmpty()
+    } else {
+        browsed
+    }
+    val selectable = remember(visible) { selectableMedia(visible) }
 
     // 选择集必须先剪掉「已经不在这个目录里的 id」。
     // 不剪的话：进了另一个目录、换了排序、文件被删之后，操作条会显示一个
@@ -217,6 +226,19 @@ fun BrowseRoute(
     // （它用倒序遍历回调查表），两个都启用时最后注册的那个才会被调用。
     BackHandler(enabled = selectedIds.isNotEmpty()) { selectedIds = emptyList() }
 
+    // 搜索态下返回键的语义是「退出搜索」，而且它比另外两个都**靠内**：
+    // 搜索框就摆在顶栏上、离用户最近；退回目录列表却不退掉搜索，
+    // 会得到一个「目录列表顶上挂着一个搜索框」的半歧义界面。
+    // 同样必须最后注册。
+    //
+    // 但「多选中」这个条件必须让位：搜索结果也支持长按多选（[BrowserSelection]），
+    // 用户刚勾了几项就按返回，直觉是取消勾选。这里若不让位，因为它最后注册、
+    // 优先级最高，一次返回会**直接把搜索连同选中一起丢掉**——搜索结果没了、
+    // 关键词没了，只能重新输一遍，比目录列表里同样的操作代价大得多。
+    // `&& selectedIds.isEmpty()` 关掉自己，就轮到上面那个多选回调处理，
+    // 于是两级退出在两种界面里是同一条语义：先取消多选，再退出当前层。
+    BackHandler(enabled = search.active && selectedIds.isEmpty()) { viewModel.closeSearch() }
+
     // 动作条、行的勾选框、两个动作（播放 / 加入播放列表）都从这里往下传，
     // 界面层不再各自判断「现在是多选还是平常」。
     val selection = BrowserSelection(
@@ -255,8 +277,12 @@ fun BrowseRoute(
         modifier = modifier,
         selection = selection,
         snackbarHostState = snackbarHostState,
+        search = search,
         folderFavorited = folderFavorited,
         onToggleFolderFavorite = viewModel::toggleFolderFavorite,
+        onSearchOpen = viewModel::openSearch,
+        onSearchQueryChange = viewModel::setSearchQuery,
+        onSearchClose = viewModel::closeSearch,
         onEnterSource = viewModel::enterSource,
         onEnterDirectory = viewModel::enterDirectory,
         onOpenCrumb = viewModel::openCrumb,
@@ -340,8 +366,13 @@ internal fun BrowseScreen(
     modifier: Modifier = Modifier,
     selection: BrowserSelection = BrowserSelection(),
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    /** 搜索态（是否在搜、关键词是什么、当前结果）。默认不搜，见 [DirectoryBrowser]。 */
+    search: BrowseSearchUiState = BrowseSearchUiState(),
     folderFavorited: Boolean = false,
     onToggleFolderFavorite: () -> Unit = {},
+    onSearchOpen: () -> Unit = {},
+    onSearchQueryChange: (String) -> Unit = {},
+    onSearchClose: () -> Unit = {},
     onEnterSource: (BrowserRoot) -> Unit = {},
     onEnterDirectory: (BrowserEntry) -> Unit = {},
     onOpenCrumb: (Int) -> Unit = {},
@@ -381,8 +412,12 @@ internal fun BrowseScreen(
             modifier = modifier,
             selection = selection,
             snackbarHostState = snackbarHostState,
+            search = search,
             folderFavorited = folderFavorited,
             onToggleFolderFavorite = onToggleFolderFavorite,
+            onSearchOpen = onSearchOpen,
+            onSearchQueryChange = onSearchQueryChange,
+            onSearchClose = onSearchClose,
             onUp = onBack,
             onEnterDirectory = onEnterDirectory,
             onOpenCrumb = onOpenCrumb,

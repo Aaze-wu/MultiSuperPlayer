@@ -166,6 +166,22 @@
     <string name="msp_browser_up">上一層</string>
     <string name="msp_browser_back_sources">返回來源清單</string>
 
+    <!-- 遞迴搜尋。搜的是檔名 + 上層資料夾名，所以提示詞要把兩者都寫出來 -->
+    <string name="msp_browser_search">搜尋</string>
+    <string name="msp_browser_search_hint">搜尋檔名或資料夾</string>
+    <string name="msp_browser_search_close">關閉搜尋</string>
+    <!-- 搜尋中的計數。和「共 %1$d 項」區分開：那是直接子項，這個是整棵樹裡的命中數 -->
+    <string name="msp_browser_search_found">找到 %1$d 項</string>
+    <string name="msp_browser_search_progress">已搜尋 %1$d 個資料夾…</string>
+    <string name="msp_browser_search_empty_title">沒有找到符合的檔案</string>
+    <string name="msp_browser_search_empty_desc">換個關鍵字試試，或者清空搜尋回到目前資料夾。</string>
+    <string name="msp_browser_search_clear">清空搜尋</string>
+    <!-- 剛開啟搜尋、還沒輸入關鍵字。必須和「沒找到」分開：那時一個字都沒搜過 -->
+    <string name="msp_browser_search_idle_title">搜尋這個來源裡的檔案</string>
+    <string name="msp_browser_search_idle_desc">輸入關鍵字，會搜尋整個來源下的所有資料夾。檔名和上層資料夾名都會符合。</string>
+    <!-- 上限（500 條命中 / 4000 個資料夾 / 16 層）沒走完時提示，不能把它說成「就這些了」 -->
+    <string name="msp_browser_search_truncated">搜尋沒有走完全部資料夾，可能還有更多結果</string>
+
     <!-- 導出（播放記錄 / 播放清單）。理由見 values/strings.xml 的同一段說明。 -->
     <string name="msp_playlists_export_open">匯出這個播放清單</string>
     <string name="msp_playlists_export_all">匯出全部播放清單</string>
