@@ -1,6 +1,7 @@
 package com.multisuperplayer.core.data.browser
 
 import com.multisuperplayer.core.model.BrowserEntry
+import com.multisuperplayer.core.model.text.MspText
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
@@ -14,10 +15,24 @@ import kotlinx.coroutines.flow.flow
  *
  * 拼路径用的是我们自己走过的名字，不是 `ref`——`ref` 对 SAF 来说是
  * `content://…/document/…`，显示出来是一串编码，用户读不出任何东西。
+ *
+ * ## 为什么还要一份 [ancestors]
+ *
+ * [parentPath] 只能用来**显示**。要让「点一下结果就跳到那个文件所在的位置」
+ * 成立，导航需要的是每一层的 `ref`，而 `ref` 从路径字符串里算不出来：
+ * SAF 的 document ref 与它的显示名之间没有可逆关系，连「父目录是谁」都要靠
+ * 逐级 `list` 才走得通（见 `BrowserTrail` 的说明）。搜索**本来就走过了每一层**，
+ * 顺手把走过的每一段记下来是零成本的；反过来在点击时才照着路径重新走下去，
+ * 那就等于把一棵可能是云盘的树再爬一遍，还可能爬不到（中途改名、权限变化）。
+ *
+ * 段的顺序与 `BrowserTrail.crumbs` 一致，且**不含搜索起点自己**——起点由调用方
+ * 从当前 trail 的第一段补上（搜索的起点就是那个来源的根）。
  */
 data class BrowserSearchHit(
     val entry: BrowserEntry,
     val parentPath: String,
+    /** 从搜索起点往下、到这一项的**父目录**为止的各段；起点那一层是空的。 */
+    val ancestors: List<BrowserCrumb> = emptyList(),
 )
 
 /**
@@ -132,6 +147,18 @@ private class SearchNode(
     val ref: String,
     val parentPath: String,
     val depth: Int,
+    /**
+     * 走到这个文件夹为止经过的各段（不含搜索起点自己）。
+     *
+     * 它和 [parentPath] 是同一件事的两种表示：一个给界面显示，一个给导航用
+     * （见 `BrowserSearchHit.ancestors`）。**两者必须一起往下传**——只记字符串
+     * 的话命中项就没有回程票了；只记段的话界面上会出现一串 `content://…/document/…`。
+     *
+     * 每个节点各持一份而不是共享一个可变列表：广度优先是逐层展开的，
+     * 兄弟节点之间没有任何关系，共享一个会被改坏的列表就是「点了 A 跳到 B」。
+     * 深度的上限是 [MAX_SEARCH_DEPTH]（16），单份拷贝最多 16 个引用。
+     */
+    val ancestors: List<BrowserCrumb>,
 )
 
 /**
@@ -172,7 +199,7 @@ internal fun searchTree(
     val hits = mutableListOf<BrowserSearchHit>()
     val visitedRefs = HashSet<String>()
     val queue = ArrayDeque<SearchNode>()
-    queue.addLast(SearchNode(ref = rootRef, parentPath = "", depth = 0))
+    queue.addLast(SearchNode(ref = rootRef, parentPath = "", depth = 0, ancestors = emptyList()))
 
     var visited = 0
     var truncated = false
@@ -192,7 +219,11 @@ internal fun searchTree(
                 }
                 if (!showHidden && entry.hidden) continue
                 if (BrowserSearchRules.matches(entry.name, node.parentPath, needle)) {
-                    hits += BrowserSearchHit(entry = entry, parentPath = node.parentPath)
+                    hits += BrowserSearchHit(
+                        entry = entry,
+                        parentPath = node.parentPath,
+                        ancestors = node.ancestors,
+                    )
                 }
                 if (entry.isDirectory) {
                     if (node.depth + 1 >= MAX_SEARCH_DEPTH) {
@@ -204,6 +235,11 @@ internal fun searchTree(
                                 ref = entry.ref,
                                 parentPath = BrowserSearchRules.childPath(node.parentPath, entry.name),
                                 depth = node.depth + 1,
+                                // 子目录的来路 = 父亲的来路 + 父亲自己。
+                                ancestors = node.ancestors + BrowserCrumb(
+                                    label = MspText.Plain(entry.name),
+                                    ref = entry.ref,
+                                ),
                             ),
                         )
                     }

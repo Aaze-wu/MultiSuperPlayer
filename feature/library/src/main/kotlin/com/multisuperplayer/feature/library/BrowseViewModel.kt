@@ -7,6 +7,7 @@ import com.multisuperplayer.core.model.text.MspText
 import com.multisuperplayer.core.data.browser.BrowserContent
 import com.multisuperplayer.core.data.browser.BrowserRepository
 import com.multisuperplayer.core.data.browser.BrowserRoot
+import com.multisuperplayer.core.data.browser.BrowserSearchHit
 import com.multisuperplayer.core.data.browser.BrowserSearchResult
 import com.multisuperplayer.core.data.browser.BrowserSort
 import com.multisuperplayer.core.data.browser.BrowserSourceKind
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.scan
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
@@ -163,6 +165,36 @@ private data class BrowseSearchTarget(
     val showHidden: Boolean,
 )
 
+/** 见 `BrowseViewModel.cachedSearch`。 */
+private data class CachedSearch(
+    val target: BrowseSearchTarget,
+    val result: BrowserSearchResult,
+)
+
+/**
+ * 「从搜索结果跳过来时，把这一条指给用户看」的**一次性**指令。
+ *
+ * 单独一个类型、而不是并进 [BrowseUiState]，是因为它的寿命完全不同：
+ * 界面定位完、闪完就要把它消掉（[BrowseViewModel.consumeReveal]），
+ * 而 `trail` / `content` 是一直留着的。混进同一个数据类的话，「跳转」这件事
+ * 会跟着每次目录刷新一起重新发一遍，于是回到那个目录时它又要闪一次。
+ *
+ * 也不做成「一个布尔值 + 一个 ref」两个字段：那样两者会各自被更新，
+ * 出现「ref 是新的、标志位已经被上一次消费掉了」这种组合。
+ */
+data class BrowseReveal(
+    /** 要在列表里指出来的那一项，值是 `BrowserEntry.ref`。 */
+    val ref: String,
+    /**
+     * 每次跳转都换一个新号。
+     *
+     * 不能只看「有没有值」：连着点同一个文件两次（中间没换目录）时，
+     * 布尔值两次都是 `true`，界面那个带 key 的 `LaunchedEffect` 不会重跑，
+     * 第二次点击就什么都不发生——用户会以为跳转坏了。号变了才算「这是新的一次」。
+     */
+    val nonce: Long,
+)
+
 /**
  * 浏览页的 ViewModel。
  *
@@ -288,6 +320,32 @@ class BrowseViewModel(
     private val searchActive = MutableStateFlow(false)
     private val searchQuery = MutableStateFlow("")
 
+    /** 见 [BrowseReveal]。 */
+    private val reveal = MutableStateFlow<BrowseReveal?>(null)
+
+    /** 自增号，见 [BrowseReveal.nonce]。 */
+    private val revealNonce = AtomicLong()
+
+    /**
+     * 界面要指出来的那一行（从搜索结果跳过来时）。用掉之后调 [consumeReveal]。
+     *
+     * 和 [BrowseUiState] 分开的理由写在 [BrowseReveal] 上。界面按它滚列表、闪一下。
+     */
+    val revealTarget: StateFlow<BrowseReveal?> = reveal.asStateFlow()
+
+    /**
+     * 上一次**已经搜完**的那份结果，连同产生它的那份输入。
+     *
+     * 存在的理由只有一个：**关掉搜索框再打开，查询词是留着的**（见 [closeSearch]），
+     * 于是每一次重开都会拿到完全相同的 `searchTarget`。若不做缓存，那一瞬间
+     * 就会重新走一遍整棵树——内部存储上这是几秒，云盘上是几十秒——而结果
+     * 一个字都不会变。用户按搜索图标的意图是「接着看刚才那份结果」。
+     *
+     * 只缓存 `finished = true` 的那一份：中途的结果是半成品，留着它下次
+     * 打开会看到一份「搜完了」的假象（界面靠 `finished` 判断要不要显示「还在搜」）。
+     */
+    private val cachedSearch = MutableStateFlow<CachedSearch?>(null)
+
     /**
      * 这一次搜索要搜哪儿、搜什么。null = 不该搜（没打开搜索框 / 还在来源清单 / 查询词是空的）。
      */
@@ -320,6 +378,14 @@ class BrowseViewModel(
             flowOf(null)
         } else {
             flow {
+                val cached = cachedSearch.value?.takeIf { it.target == target }
+                if (cached != null) {
+                    // 同一份输入上次已经搜完：直接把那份结果摆回去，不再走树。
+                    // 连防抖一起跳过——用户按下搜索图标的那一刻就该看到结果，
+                    // 让他再等 300ms 看着上一次的结果不变，只会被当成没反应过来。
+                    emit(cached.result)
+                    return@flow
+                }
                 delay(SEARCH_DEBOUNCE_MS)
                 emitAll(
                     browser.search(
@@ -327,7 +393,10 @@ class BrowseViewModel(
                         rootRef = target.rootRef,
                         query = target.query,
                         showHidden = target.showHidden,
-                    ),
+                    ).onEach { result ->
+                        // 只记「搜完了」的那一份，理由见 [cachedSearch]。
+                        if (result.finished) cachedSearch.value = CachedSearch(target, result)
+                    },
                 )
             }
         }
@@ -357,12 +426,15 @@ class BrowseViewModel(
     /**
      * 关掉搜索框，回到目录列表。
      *
-     * 同时清空查询词：留着它会让「下次打开搜索框」先看到上一次的词和上次的结果，
-     * 而用户按搜索图标的意图是「搜一个新的东西」。
+     * **保留查询词**。用户关掉搜索框通常只是「先不看了」——他刚在这棵树上找过
+     * 一批东西，接着还要再找几个，或者想回到刚才那份结果里点下一项。
+     * 清空的话，每一次都要把关键词重打一遍，而输入法的候选词不会记得它。
+     *
+     * 真要丢掉关键词有明确的出口：[setSearchQuery] 传空串（空状态里的「清除」按钮），
+     * 那之后 [searchTarget] 变成 null，重开搜索框就是一个干净的空输入框。
      */
     fun closeSearch() {
         searchActive.value = false
-        searchQuery.value = ""
     }
 
     /**
@@ -374,6 +446,56 @@ class BrowseViewModel(
      */
     private fun dropSearch() {
         if (searchActive.value) closeSearch()
+    }
+
+    /**
+     * 点了搜索结果里的一项：**跳到它所在的位置**，并把它指出来。
+     *
+     * 这是搜索结果的默认动作。结果列表是**压平**的（一棵树上的所有命中项并排排），
+     * 所以「点一下就播放」其实是越过了用户最想要的那一步——他想先知道这个东西
+     * 在哪个文件夹里、周围还有哪些同名文件，再决定放哪个。跳转给了他这一步，
+     * 而播放仍然是一次点击（跳过去之后目标行已经被闪示指出，再点就是播）。
+     *
+     * 目录与文件的目标位置不同：
+     *
+     * - 命中的是**目录**：直接进那个目录。目录本身就是位置，没有「指出来」可言。
+     * - 命中的是**文件**（含字幕）：停在它所在的目录，并用 [BrowseReveal] 让界面
+     *   滚到它、闪一下。否则用户面对的是个几百行的列表，还得自己找一遍。
+     */
+    fun revealSearchHit(hit: BrowserSearchHit) {
+        val current = trail.value ?: return
+        // 组装位置 = 搜索起点 + 命中项走过的各段。
+        //
+        // 起点取 `crumbs.first()` 而不是整条 `current`：搜索是从**这个来源的根**
+        // 开始的（见 [searchTarget]），用户点搜索图标之前停在哪个子目录与结果无关。
+        // 用整条 `current` 的话，面包屑上会凭空多出几层他没走过的目录，
+        // 而且「上一层」会退到一个跟结果毫无关系的地方。
+        val base = BrowserTrail(
+            kind = current.kind,
+            crumbs = listOf(current.crumbs.first()) + hit.ancestors,
+        )
+        // 必须先收起搜索再换位置：`searchTarget` 的起点是当前 trail 的第一段，
+        // 换完再收也没错，但中间那一帧会出现「新目录的内容 + 还挂着的旧结果」，
+        // 而旧结果的 `parentPath` 是按老起点拼的，界面上会显示错的路径。
+        dropSearch()
+        trail.value = if (hit.entry.isDirectory) base.enter(hit.entry) else base
+        if (!hit.entry.isDirectory) {
+            reveal.value = BrowseReveal(hit.entry.ref, revealNonce.incrementAndGet())
+        }
+    }
+
+    /**
+     * 界面已经把 [BrowseReveal] 用掉了（滚到目标行、闪完）。
+     *
+     * 必须消掉，否则那份指令会一直挂在状态里，而它是跟着 `revealTarget` 走的：
+     * 以后每次重建那个目录的列表（切标签、旋转屏幕）都会再闪一次，
+     * 用户会以为有个未读的东西在那儿。
+     *
+     * 只消掉 [nonce] 对得上的那一条：闪示是异步的（要几百毫秒），期间用户完全可能
+     * 已经点了另一个文件，那次跳转的新指令不能被这次的收尾动作抹掉。
+     */
+    fun consumeReveal(nonce: Long) {
+        reveal.update { current -> if (current?.nonce == nonce) null else current }
     }
 
     /**

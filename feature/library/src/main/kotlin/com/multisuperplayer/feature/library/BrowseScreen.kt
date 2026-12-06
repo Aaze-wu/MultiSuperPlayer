@@ -51,6 +51,7 @@ import com.multisuperplayer.core.common.log.MspLog
 import com.multisuperplayer.core.data.browser.BrowserContent
 import com.multisuperplayer.core.data.browser.BrowserRoot
 import com.multisuperplayer.core.data.browser.BrowserRootIssue
+import com.multisuperplayer.core.data.browser.BrowserSearchHit
 import com.multisuperplayer.core.data.browser.BrowserSort
 import com.multisuperplayer.core.data.browser.BrowserSourceKind
 import com.multisuperplayer.core.data.settings.HintIds
@@ -272,6 +273,11 @@ fun BrowseRoute(
         ref = trail.current.ref,
     )
 
+    // 跳转指令（「滚到这一行、闪一下」）。必须和 `search` 一起观察：跳转恰好会
+    // 把搜索关掉，两条状态在同一次重组里变，分两次读会出现「列表已经换回目录了，
+    // 但指令还没到」的中间帧。
+    val reveal by viewModel.revealTarget.collectAsStateWithLifecycle()
+
     BrowseScreen(
         state = state,
         modifier = modifier,
@@ -283,6 +289,9 @@ fun BrowseRoute(
         onSearchOpen = viewModel::openSearch,
         onSearchQueryChange = viewModel::setSearchQuery,
         onSearchClose = viewModel::closeSearch,
+        onRevealHit = viewModel::revealSearchHit,
+        reveal = reveal,
+        onRevealConsumed = viewModel::consumeReveal,
         onEnterSource = viewModel::enterSource,
         onEnterDirectory = viewModel::enterDirectory,
         onOpenCrumb = viewModel::openCrumb,
@@ -373,6 +382,12 @@ internal fun BrowseScreen(
     onSearchOpen: () -> Unit = {},
     onSearchQueryChange: (String) -> Unit = {},
     onSearchClose: () -> Unit = {},
+    /** 点了搜索结果里的一项：跳到它在的地方（不直接播）。 */
+    onRevealHit: (BrowserSearchHit) -> Unit = {},
+    /** 界面要指出来的那一行（见 `BrowseReveal`）。 */
+    reveal: BrowseReveal? = null,
+    /** 那一行已经滚到可见、闪完了。 */
+    onRevealConsumed: (Long) -> Unit = {},
     onEnterSource: (BrowserRoot) -> Unit = {},
     onEnterDirectory: (BrowserEntry) -> Unit = {},
     onOpenCrumb: (Int) -> Unit = {},
@@ -418,6 +433,9 @@ internal fun BrowseScreen(
             onSearchOpen = onSearchOpen,
             onSearchQueryChange = onSearchQueryChange,
             onSearchClose = onSearchClose,
+            onRevealHit = onRevealHit,
+            reveal = reveal,
+            onRevealConsumed = onRevealConsumed,
             onUp = onBack,
             onEnterDirectory = onEnterDirectory,
             onOpenCrumb = onOpenCrumb,

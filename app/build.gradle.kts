@@ -121,8 +121,11 @@ plugins {
 // 走查有上限（500 条结果 / 4000 个目录 / 16 层）并在中途发进度。另修一处返回键行为——
 // 搜索态下若已多选，返回先取消选中、再退出搜索（原先直接退掉整个搜索，关键词与结果全丢）。
 // 只改浏览页，不动数据格式、不加权限。
+// 1.4.17 改的是搜索结果被点中之后去哪：原先点一下就播放/进目录，等于跳过了「它在哪个文件夹、
+// 旁边还有什么」这一步；现在点击一律**跳到它在目录里的位置并闪示三下**，长按仍然是多选。
+// 只改浏览页的 Compose 层与 `BrowserSearchHit`（多带一段 `ancestors`），不动数据格式、不加权限。
 
-val appVersionName: String = "1.4.16"
+val appVersionName: String = "1.4.17"
 
 /** 去掉预发行后缀的数值部分（`0.6.1-alpha.1` → `0.6.1`）。 */
 val appVersionCore: String = appVersionName.substringBefore('-').trim()

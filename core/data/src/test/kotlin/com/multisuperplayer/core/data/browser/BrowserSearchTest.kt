@@ -106,6 +106,36 @@ class BrowserSearchTest {
     }
 
     @Test
+    fun `命中深层文件时带上从起点到它上级的每一级目录`() = runBlocking {
+        val source = FakeSource()
+        source.dir("root", dir("root", "Movies"))
+        source.dir("root/Movies", dir("root/Movies", "2024"), dir("root/Movies", "Extra"))
+        source.dir("root/Movies/2024", file("root/Movies/2024", "Interstellar.mp4"))
+        source.dir("root/Movies/Extra")
+
+        val final = searchTree(source, "root", "interstellar", showHidden = true).toList().last()
+
+        // 点搜索结果要能跳过去，而 SAF 的 document ref 与显示名之间没有可逆关系，
+        // 光靠 `parentPath` 那串文字反推不出任何一级的 ref。所以每一级都得在
+        // 走目录树时顺手记下来——零成本，也不可能出现「跳不过去」的情况。
+        assertEquals(
+            listOf("root/Movies", "root/Movies/2024"),
+            final.hits.single().ancestors.map { it.ref },
+        )
+    }
+
+    @Test
+    fun `起点自己那一层的命中没有上级目录`() = runBlocking {
+        val source = FakeSource()
+        source.dir("root", file("root", "Interstellar.mp4"))
+
+        val final = searchTree(source, "root", "interstellar", showHidden = true).toList().last()
+
+        // 空列表表示「就在起点这一层」：跳过去只需要列出起点，不要凭空多一级。
+        assertTrue(final.hits.single().ancestors.isEmpty())
+    }
+
+    @Test
     fun `命中文件夹本身时相对路径是它的上级`() = runBlocking {
         val source = FakeSource()
         source.add("root", dir("root", "Movies"))

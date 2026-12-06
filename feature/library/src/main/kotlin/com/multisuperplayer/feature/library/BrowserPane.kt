@@ -44,6 +44,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -59,9 +60,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -122,6 +127,12 @@ internal fun DirectoryBrowser(
     onSearchOpen: () -> Unit = {},
     onSearchQueryChange: (String) -> Unit = {},
     onSearchClose: () -> Unit = {},
+    /** 点了搜索结果里的一项（目录或文件都要）：跳到它在的地方。 */
+    onRevealHit: (BrowserSearchHit) -> Unit = {},
+    /** 界面要指出来的那一行（见 `BrowseReveal`）；null = 没有。 */
+    reveal: BrowseReveal? = null,
+    /** 那一行已经滚到可见、闪完了，把指令收掉。 */
+    onRevealConsumed: (Long) -> Unit = {},
     onUp: () -> Unit = {},
     onEnterDirectory: (BrowserEntry) -> Unit = {},
     onOpenCrumb: (Int) -> Unit = {},
@@ -284,9 +295,7 @@ internal fun DirectoryBrowser(
                 SearchBody(
                     search = search,
                     selection = selection,
-                    onEnterDirectory = onEnterDirectory,
-                    onOpenFile = onOpenFile,
-                    onOpenSubtitle = onOpenSubtitle,
+                    onRevealHit = onRevealHit,
                     onClear = { onSearchQueryChange("") },
                 )
             } else {
@@ -299,6 +308,8 @@ internal fun DirectoryBrowser(
                     onScrollPositionChanged = onScrollPositionChanged,
                     folderCounts = folderCounts,
                     selection = selection,
+                    reveal = reveal,
+                    onRevealConsumed = onRevealConsumed,
                     onEnterDirectory = onEnterDirectory,
                     onOpenFile = onOpenFile,
                     onOpenSubtitle = onOpenSubtitle,
@@ -409,9 +420,7 @@ private fun SearchHeader(search: BrowseSearchUiState) {
 private fun SearchBody(
     search: BrowseSearchUiState,
     selection: BrowserSelection,
-    onEnterDirectory: (BrowserEntry) -> Unit,
-    onOpenFile: (BrowserEntry) -> Unit,
-    onOpenSubtitle: (BrowserEntry) -> Unit,
+    onRevealHit: (BrowserSearchHit) -> Unit,
     onClear: () -> Unit,
 ) {
     val result = search.result
@@ -448,9 +457,7 @@ private fun SearchBody(
                 hits = result.hits,
                 query = search.query,
                 selection = selection,
-                onEnterDirectory = onEnterDirectory,
-                onOpenFile = onOpenFile,
-                onOpenSubtitle = onOpenSubtitle,
+                onRevealHit = onRevealHit,
             )
         }
     }
@@ -473,9 +480,7 @@ private fun SearchResultList(
     hits: List<BrowserSearchHit>,
     query: String,
     selection: BrowserSelection,
-    onEnterDirectory: (BrowserEntry) -> Unit,
-    onOpenFile: (BrowserEntry) -> Unit,
-    onOpenSubtitle: (BrowserEntry) -> Unit,
+    onRevealHit: (BrowserSearchHit) -> Unit,
 ) {
     val listState = rememberLazyListState()
     // 换了关键词就回到顶部：用户改了词是在问另一个问题，不是在同一次结果里往下翻。
@@ -496,9 +501,15 @@ private fun SearchResultList(
                 selected = hit.entry.mediaId in selection.ids,
                 selectionMode = selection.mode,
                 onToggleSelection = { selection.onToggle(hit.entry.mediaId) },
-                onEnterDirectory = onEnterDirectory,
-                onOpenFile = onOpenFile,
-                onOpenSubtitle = onOpenSubtitle,
+                // 搜索列表里**点击一律跳转**，不直接播放（见 `BrowseViewModel.revealSearchHit`）：
+                // 结果行是压平的，点一下就播放等于跳过了「它在哪个目录、旁边还有什么」这一步，
+                // 而这一步恰恰是用户搜到之后最想看的。跳过去之后目标行已被闪示指出，再点就是播。
+                //
+                // 长按仍然是「进多选」——那是另一条路（见 `BrowserEntryRow` 的 onLongClick）。
+                onJump = { onRevealHit(hit) },
+                onEnterDirectory = {},
+                onOpenFile = {},
+                onOpenSubtitle = {},
             )
         }
     }
@@ -640,6 +651,19 @@ private val CrumbEdgePadding = 12.dp
 /** 「…」右侧那一段渐隐的宽度：够了就行，再宽会吃掉可读内容。 */
 private val CrumbTailFade = 12.dp
 
+/** 跳转定位后的闪示：亮 → 灭算一轮。三轮足够把眼睛引过去，再多就变成烦人了。 */
+private const val RevealFlashRounds = 3
+private const val RevealFlashOnMs = 400L
+private const val RevealFlashOffMs = 200L
+
+/**
+ * 等目标行「出现在列表里」的上限。
+ *
+ * 目录内容是异步取的：跳转那一刻列表还是空的，等一秒还没等到就说明这一项真的不在
+ * （被别的应用删了/改名了），再等下去只会让指令一直挂着。
+ */
+private const val RevealWaitMs = 1_500L
+
 @Composable
 private fun BrowserBody(
     content: BrowserContent,
@@ -649,6 +673,9 @@ private fun BrowserBody(
     onScrollPositionChanged: (String, BrowseScrollPosition) -> Unit,
     folderCounts: Map<String, Int>,
     selection: BrowserSelection,
+    /** 见 `BrowseReveal`。 */
+    reveal: BrowseReveal?,
+    onRevealConsumed: (Long) -> Unit,
     onEnterDirectory: (BrowserEntry) -> Unit,
     onOpenFile: (BrowserEntry) -> Unit,
     onOpenSubtitle: (BrowserEntry) -> Unit,
@@ -707,6 +734,8 @@ private fun BrowserBody(
                     onScrollPositionChanged = onScrollPositionChanged,
                     folderCounts = folderCounts,
                     selection = selection,
+                    reveal = reveal,
+                    onRevealConsumed = onRevealConsumed,
                     onEnterDirectory = onEnterDirectory,
                     onOpenFile = onOpenFile,
                     onOpenSubtitle = onOpenSubtitle,
@@ -758,6 +787,9 @@ private fun DirectoryList(
     onScrollPositionChanged: (String, BrowseScrollPosition) -> Unit,
     folderCounts: Map<String, Int>,
     selection: BrowserSelection,
+    /** 见 `BrowseReveal`。 */
+    reveal: BrowseReveal?,
+    onRevealConsumed: (Long) -> Unit,
     onEnterDirectory: (BrowserEntry) -> Unit,
     onOpenFile: (BrowserEntry) -> Unit,
     onOpenSubtitle: (BrowserEntry) -> Unit,
@@ -791,6 +823,44 @@ private fun DirectoryList(
                 }
             }
     }
+    // 「把目标行指给用户看」：滚到它，闪几下，然后把指令收掉。
+    //
+    // 必须写在上面两个 effect **之后**：同帧启动时按声明顺序执行，而恢复位置这件事
+    // 不能盖住用户刚刚才点的那个目标（他会看到列表滚到上次停的地方，而自己点的那一项
+    // 还在屏幕外）。
+    //
+    // key 用 `reveal?.nonce` 而不是 `reveal`：`BrowseReveal` 是个 data class，
+    // 两次跳转的 `ref` 有可能相同而 `nonce` 一定不同——只有后者才是「这是新的一次」。
+    val flashing = remember(directoryRef) { mutableStateOf(false) }
+    // `LaunchedEffect` 的 block 只在 key 变化时重启：它捕获的 `entries` 会**冻在启动那一刻**，
+    // 后面内容到了重组出新列表，旧闭包看到的还是空的那个。所以这里必须走一层
+    // `rememberUpdatedState`，让 `snapshotFlow` 每次重组都读到当下的列表。
+    val currentEntries by rememberUpdatedState(entries)
+    LaunchedEffect(directoryRef, reveal?.nonce) {
+        val target = reveal ?: return@LaunchedEffect
+        // 跳转刚发生的那一帧，这个目录的条目**还在路上**：`content` 是异步算出来的，
+        // 列表头一帧拿到的是空（或是上一个目录的残留）。此刻查不到目标就当场放弃，
+        // 用户看到的是「跳过来了，但没有任何提示」——闪烁逻辑写得再对也不会跑。
+        // 所以先等它出现；等不到才是真的不在这儿（在别的应用里被删掉/改名了），
+        // 那时也只把指令收掉：留着它，下次再进这个目录还会找一遍、还是找不到。
+        val index = withTimeoutOrNull(RevealWaitMs) {
+            snapshotFlow { currentEntries.indexOfFirst { it.ref == target.ref } }.first { it >= 0 }
+        }
+        if (index == null) {
+            onRevealConsumed(target.nonce)
+            return@LaunchedEffect
+        }
+        // 顶格对齐而不是「只要可见」：目标在屏幕最下沿时只露出一半行，
+        // 闪示也救不回「我到底该看哪一条」。末尾几项会被列表最大值夹住，那是对的。
+        listState.scrollToItem(index)
+        repeat(RevealFlashRounds) {
+            flashing.value = true
+            delay(RevealFlashOnMs)
+            flashing.value = false
+            delay(RevealFlashOffMs)
+        }
+        onRevealConsumed(target.nonce)
+    }
     LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
         items(items = entries, key = { it.ref }) { entry ->
             BrowserEntryRow(
@@ -802,6 +872,7 @@ private fun DirectoryList(
                 onEnterDirectory = onEnterDirectory,
                 onOpenFile = onOpenFile,
                 onOpenSubtitle = onOpenSubtitle,
+                highlighted = flashing.value && reveal?.ref == entry.ref,
             )
         }
     }
@@ -849,6 +920,16 @@ private fun BrowserEntryRow(
     onEnterDirectory: (BrowserEntry) -> Unit,
     onOpenFile: (BrowserEntry) -> Unit,
     onOpenSubtitle: (BrowserEntry) -> Unit,
+    /**
+     * 非 null = 这一行处在「搜索结果列表」里，单击一律走它（跳转），**不走**
+     * 上面那三个直接动作。null = 普通目录列表，按目录/字幕/媒体分流。
+     *
+     * 用一个可空回调而不是一个 `isSearchResult: Boolean`：判据只有一个，
+     * 而布尔开关还得再配一个回调，两者可以各说各话。
+     */
+    onJump: (() -> Unit)? = null,
+    /** 刚被「跳转」指定为要指给用户看的那一行，正在闪烁。 */
+    highlighted: Boolean = false,
 ) {
     val directory = entry.isDirectory
     // 字幕的后缀清单只有一份（`subtitleFileExtensions`）：自动查找和手动指定必须
@@ -858,18 +939,23 @@ private fun BrowserEntryRow(
     // 所以它们既不能被勾，也不给选中底色——看得见却做不了任何事的勾选框比
     // 没有勾选框更难理解。
     val selectable = entry.playable
+    // 底色优先级：勾选中 > 正在闪示 > 普通。后两个不会同时成立（闪示只出现在
+    // 非多选态：跳转会退出搜索，而多选态里点击是勾选）。
+    val rowColor = when {
+        selected -> MaterialTheme.colorScheme.secondaryContainer
+        highlighted -> MaterialTheme.colorScheme.tertiaryContainer
+        else -> MaterialTheme.colorScheme.surface
+    }
     Surface(
-        color = if (selected) {
-            MaterialTheme.colorScheme.secondaryContainer
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
+        color = rowColor,
         modifier = Modifier.combinedClickable(
             onClick = {
                 if (selectionMode) {
                     // 禁用状态的勾选框不该能吃点击：目录行在多选态里是「看得见、
                     // 但没事可做」，所以点它什么也不发生。
                     if (selectable) onToggleSelection()
+                } else if (onJump != null) {
+                    onJump()
                 } else {
                     when {
                         directory -> onEnterDirectory(entry)
@@ -881,7 +967,11 @@ private fun BrowserEntryRow(
             onLongClick = { if (!selectionMode && selectable) onToggleSelection() },
         ),
     ) {
+        // `ListItem` 自己会用一个不透明的 `containerColor`（默认 surface）铺满整行，
+        // 把外层 `Surface` 的着色整片盖掉。表现极具欺骗性：状态、日志、颜色全都
+        // 正确，屏幕上却一点变化都没有。所以底色必须同时交给它画。
         ListItem(
+            colors = ListItemDefaults.colors(containerColor = rowColor),
             leadingContent = {
                 if (selectionMode) {
                     Checkbox(checked = selected, onCheckedChange = null, enabled = selectable)
